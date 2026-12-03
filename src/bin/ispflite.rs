@@ -10,9 +10,10 @@ use eframe::egui::{
 };
 use ispflite::highlight::{ColorCarry, COBOL_KEYWORD, COMMENT, DIRECTIVE, KEYWORD, NUMBER, STRING};
 use ispflite::{
-    cobol_outline, cobol_path, color_line, copy_name_links, definition_at, help_text, name_index,
-    paragraph_calls, same_file, swapbar_fields, swapbar_window, variable_uses, EditorKey,
-    EditorView, Focus, NextLineCursor, ParagraphCall, PendingClose, PointerTarget, ScrollDir,
+    cobol_outline, cobol_path, color_line, copy_name_links, definition_at, name_index,
+    paragraph_callers, paragraph_calls, paragraph_definition_at, same_file, swapbar_fields,
+    swapbar_window, variable_uses, CallerEntry, EditorKey, EditorView, Focus, NextLineCursor,
+    ParagraphCall, PendingClose, PointerTarget, ScrollDir,
     Session,
 };
 
@@ -211,6 +212,10 @@ enum DialogKind {
     End,
     Reopen,
     Options,
+    Find,
+    Bookmark,
+    CallBy,
+    Keys,
     Help,
     About,
     Recent,
@@ -238,6 +243,13 @@ struct Window {
     help_open: bool,
     options_open: bool,
     options_draft: Option<OptionsDraft>,
+    find_open: bool,
+    find_text: String,
+    find_match_case: bool,
+    find_backward: bool,
+    bookmark_open: bool,
+    call_by: Option<(String, Vec<CallerEntry>)>,
+    keys_open: bool,
     about_open: bool,
     enter_key: EnterKey,
     next_line_at: NextLineCursor,
@@ -281,6 +293,7 @@ struct Window {
     recent_limit: usize,
     recent: Vec<std::path::PathBuf>,
     recent_open: bool,
+    recent_selected: Vec<std::path::PathBuf>,
     /// Right-click menu for one file tab. The position is the pointer.
     tab_menu: Option<TabMenu>,
     /// Ignore the click that opened the tab menu.
@@ -344,6 +357,13 @@ impl Window {
             help_open: false,
             options_open: false,
             options_draft: None,
+            find_open: false,
+            find_text: String::new(),
+            find_match_case: false,
+            find_backward: false,
+            bookmark_open: false,
+            call_by: None,
+            keys_open: false,
             about_open: false,
             enter_key: EnterKey::BothCtrl,
             next_line_at: NextLineCursor::LineNumber,
@@ -371,6 +391,7 @@ impl Window {
             recent_limit: 10,
             recent: Vec::new(),
             recent_open: false,
+            recent_selected: Vec::new(),
             tab_menu: None,
             tab_menu_fresh: false,
             editor_menu: None,
@@ -891,6 +912,10 @@ impl Window {
             self.view.select_all();
             return;
         }
+        if shortcut && key == Key::F && !modifiers.shift {
+            self.find_open = true;
+            return;
+        }
         if shortcut && (key == Key::Plus || (key == Key::Equals && modifiers.shift)) {
             self.zoom_in();
             return;
@@ -925,7 +950,7 @@ impl Window {
                 return;
             }
             Key::F2 => {
-                self.view.set_status("Split is not available");
+                self.bookmark_open = true;
                 return;
             }
             Key::F3 => {
@@ -1587,6 +1612,7 @@ impl Window {
                                     if response.clicked() {
                                         self.swap_point = false;
                                         self.view.jump_to_line(entry.line, 1);
+                                        self.view.request_scroll_second_if_offscreen();
                                     }
                                 }
                                 self.outline_follow = follow;
@@ -1692,7 +1718,8 @@ impl Window {
         self.handle_scrollbar(ui, bar_rect, rows.len());
         let follow = self.view.take_follow();
         let second = self.view.take_scroll_second();
-        if follow || second {
+        let find_second = self.view.take_scroll_second_if_offscreen();
+        if follow || second || find_second {
             self.reveal_column(visible_cols);
             let cursor_line = self.view.cursor().0;
             let idx = rows
@@ -1705,6 +1732,8 @@ impl Window {
                 } else {
                     idx
                 }
+            } else if find_second {
+                revealed_top_second_line(self.top_row, idx, page)
             } else {
                 revealed_top(self.top_row, idx, page)
             };
@@ -1956,7 +1985,17 @@ impl Window {
                         let tab = self.view.session.current();
                         let folder = tab.path.as_ref().and_then(|path| path.parent());
                         let index = name_index(&tab.doc, folder);
-                        if let Some(link) = definition_at(
+                        if let Some(para) = paragraph_definition_at(
+                            shown.as_ref(),
+                            row.line,
+                            col,
+                            &index.paragraphs,
+                        ) {
+                            let entries = paragraph_callers(&tab.doc, &para);
+                            self.tab_menu = None;
+                            self.editor_menu = None;
+                            self.call_by = Some((para, entries));
+                        } else if let Some(link) = definition_at(
                             shown.as_ref(),
                             row.line,
                             col,
@@ -1978,6 +2017,17 @@ impl Window {
                             self.editor_menu_fresh = true;
                             let _ = pos;
                         }
+                    }
+                }
+            } else if response.double_clicked() {
+                if let Some(pos) = response.interact_pointer_pos() {
+                    let x = pos.x - rect.min.x;
+                    if !sentinel && !exclude && x >= prefix_w + gap {
+                        let col = ((x - prefix_w - gap) / char_w).floor() as usize + 1 + hscroll;
+                        self.swap_point = false;
+                        self.view.select_word(row.line, col);
+                    } else {
+                        self.click_row(row.line, x, prefix_w, gap, char_w);
                     }
                 }
             } else if response.clicked() {
@@ -2634,6 +2684,24 @@ impl eframe::App for Window {
         if self.options_open {
             self.options_dialog(ui.ctx());
         }
+        if self.find_open {
+            self.find_dialog(ui.ctx());
+        }
+        if self.view.session.take_bookmark_dialog() {
+            self.bookmark_open = true;
+        }
+        if self.view.session.take_keys_dialog() {
+            self.keys_open = true;
+        }
+        if self.bookmark_open {
+            self.bookmark_dialog(ui.ctx());
+        }
+        if self.call_by.is_some() {
+            self.call_by_dialog(ui.ctx());
+        }
+        if self.keys_open {
+            self.keys_dialog(ui.ctx());
+        }
         if self.recent_open {
             self.recent_dialog(ui.ctx());
         }
@@ -2797,16 +2865,52 @@ impl Window {
     }
 
     fn help_dialog(&mut self, ctx: &egui::Context) {
+        const HELP_ROWS: &[(&str, &str)] = &[
+            ("FIND string [opts] | F", "Search for text (NEXT|ALL|FIRST|LAST|PREV, CHARS|PREFIX|SUFFIX|WORD, X|NX, cols, .lab1 .lab2)"),
+            ("CHANGE old new [opts] | C", "Replace text; parameters may appear in any order"),
+            ("LOCATE line | L line | .label", "Jump to line number or label (.ZF, .ZL, .HERE)"),
+            (":line command", "Run line command from primary line (e.g. :5 D, :.ZL I3, :2 XX)"),
+            ("Line commands", "D/Dn/DD, I/In/N, X/Xn/XX, F/Fn, L/Ln, S, C/Cn/CC, M/Mn/MM, A/An, B/Bn, R/Rn/RR, UC/LC, shift, O/OO, H/HH, W/WW, COLS, TABS, BNDS, MASK, MARK"),
+            ("TEXT line new text", "Replace the text of a line"),
+            ("LABEL line .name", "Set a label on a line (omit .name to clear)"),
+            ("BOOKMARK [name] | BM", "Show Bookmark(s) dialog, or set a bookmark on the cursor line; type .name in the number column"),
+            ("KEYS", "Show F1-F12 function key assignments"),
+            ("TAG line :name", "Set a tag on a line"),
+            ("BOUNDS [left [right]] | BNDS", "Set search/edit column bounds (right 0 = end of line)"),
+            ("RESET [kind] | RES", "Clear highlights/markers (CHANGE|COMMAND|ERROR|EXCLUDED|FIND|HIDE|LABEL|SPECIAL|ALL)"),
+            ("DELETE string [opts] | DEL", "Delete matching lines (NEXT|PREV|FIRST|LAST|ALL)"),
+            ("EXCLUDE string | X [ALL]", "Hide matching lines (EXCLUDE ALL hides every line)"),
+            ("SORT [A|D]", "Sort lines ascending or descending"),
+            ("TOP | BOTTOM | UP/DOWN/LEFT/RIGHT [n]", "Scroll viewport or jump to top/bottom"),
+            ("RFIND [PREV] | RCHANGE | RLOC", "Repeat last FIND, CHANGE, or LOCATE"),
+            ("NFIND | NEXCLUDE | NDELETE", "Find, exclude, or delete non-matching lines"),
+            ("FLIP | SHOW [str] | HIDE [str]", "Toggle or change excluded lines"),
+            ("CUT | CLIP | PASTE", "Copy/paste C/CC marked lines (or all lines when none marked)"),
+            ("COPY | CREATE | REPLACE | SAVEAS | RENAME", "File operations with a path"),
+            ("CANCEL | CAN | EXIT", "Close without saving (CANCEL) or save and close (EXIT)"),
+            ("JOIN | SPLIT | APPEND | PREPEND | ALIGN | COMPRESS", "Line editing utilities"),
+            ("UC | LC | SC | TC | LINE n | HEX | COLS [ON|OFF]", "Case conversion and display options"),
+            ("RENUM [ON|OFF] [STD|COBOL|DISPLAY]", "Renumber sequence numbers from 100 by 100"),
+            ("SWAPBAR [ON|OFF] | SWAP | START", "Manage open screens (F4 = SWAP LIST, F9 = SWAP)"),
+            ("UNDO | REDO", "Undo or redo edits"),
+            ("OPEN path | SAVE [path] | ENCODING [UTF8|ANSI]", "Open, save, or switch file encoding"),
+            ("TABS | TAB n", "List or switch tabs; stack commands with ;"),
+        ];
         let mut open = self.help_open;
         let mut close = false;
+        let rows: Vec<Vec<String>> = HELP_ROWS
+            .iter()
+            .map(|(cmd, desc)| vec![(*cmd).to_string(), (*desc).to_string()])
+            .collect();
         egui::Window::new("Help")
             .collapsible(false)
             .resizable(true)
-            .default_width(680.0)
+            .default_width(920.0)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .open(&mut open)
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
+                egui::ScrollArea::both()
+                    .id_salt("help_table_scroll")
                     .max_height(480.0)
                     .show(ui, |ui| {
                         let delta = ui.input(|input| {
@@ -2828,8 +2932,15 @@ impl Window {
                         if delta.y != 0.0 {
                             ui.scroll_with_delta(delta);
                         }
-                        ui.monospace(help_text());
+                        draw_bordered_table(
+                            ui,
+                            "help_table",
+                            &["Command", "Description"],
+                            &rows,
+                            false,
+                        );
                     });
+                ui.add_space(8.0);
                 let ok = ui.button("OK");
                 self.grab_focus(DialogKind::Help, &ok);
                 ok.ctx.memory_mut(|mem| {
@@ -2862,7 +2973,7 @@ impl Window {
                 ui.set_min_width(280.0);
                 ui.vertical_centered(|ui| {
                     ui.label(format!("ISPFLite v{VERSION}"));
-                    ui.label("By KC Wong via Grok AI ");
+                    ui.label("By KC Wong");
                     ui.label("Nov 2026");
                     ui.add_space(8.0);
                     let ok = ui.button("OK");
@@ -2992,6 +3103,280 @@ impl Window {
         }
     }
 
+    fn find_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = self.find_open;
+        let mut run_find = false;
+        let mut cancel = false;
+        let mut query_changed = false;
+        egui::Window::new("Find")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_min_width(300.0);
+                ui.horizontal(|ui| {
+                    ui.label("Find what:");
+                    let input = ui.add(
+                        egui::TextEdit::singleline(&mut self.find_text).desired_width(220.0),
+                    );
+                    self.grab_focus(DialogKind::Find, &input);
+                    if input.changed() {
+                        query_changed = true;
+                    }
+                    let enter_pressed =
+                        input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    let attention_enter = self.dialog_confirm && input.has_focus();
+                    if enter_pressed || attention_enter {
+                        self.dialog_confirm = false;
+                        run_find = true;
+                        input.request_focus();
+                    }
+                });
+                ui.add_space(6.0);
+                let match_case = ui.checkbox(&mut self.find_match_case, "Match case");
+                if match_case.changed() {
+                    query_changed = true;
+                }
+                ui.checkbox(&mut self.find_backward, "Search backward");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let find_next = ui.button("Find Next");
+                    if self.activated(&find_next) {
+                        run_find = true;
+                    }
+                    let cancel_button = ui.button("Cancel");
+                    if self.activated(&cancel_button) {
+                        cancel = true;
+                    }
+                });
+            });
+        if query_changed {
+            self.view.clear_find_edge();
+        }
+        if run_find {
+            let text = self.find_text.clone();
+            let match_case = self.find_match_case;
+            let backward = self.find_backward;
+            self.view.find_text(&text, match_case, backward);
+        }
+        self.find_open = open && !cancel;
+    }
+
+    fn bookmark_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = self.bookmark_open;
+        let bookmarks: Vec<(usize, u32, String, String)> = {
+            let doc = &self.view.session.current().doc;
+            let mut list = Vec::new();
+            for line in 1..doc.last_line() {
+                if let Ok(row) = doc.line(line) {
+                    if let Some(label) = &row.label {
+                        let preview: String = row.text().chars().take(80).collect();
+                        list.push((line, row.seq, label.clone(), preview));
+                    }
+                }
+            }
+            list
+        };
+        // The Text column is always padded to 80 characters so the dialog is
+        // wide enough for a full 80-column line without wrapping or clipping.
+        const TEXT_COLS: usize = 80;
+        let label_cols = bookmarks
+            .iter()
+            .map(|(_, _, label, _)| label.chars().count())
+            .max()
+            .unwrap_or(0)
+            .max("Label".len());
+        let rows: Vec<Vec<String>> = bookmarks
+            .iter()
+            .map(|(_, seq, label, preview)| {
+                vec![
+                    format!("{seq:>6}"),
+                    label.clone(),
+                    format!("{preview:<TEXT_COLS$}"),
+                ]
+            })
+            .collect();
+        let mut pick = None;
+        let glyph_w = ctx.fonts_mut(|fonts| fonts.glyph_width(&FontId::monospace(14.0), 'M'));
+        let table_w = glyph_w * (6 + label_cols + TEXT_COLS) as f32 + 8.0 * 2.0 * 3.0;
+        let screen_w = (ctx.content_rect().width() - 40.0).max(320.0);
+        // Room for the vertical scroll bar beside the table.
+        let dialog_w = (table_w + 24.0).min(screen_w);
+        egui::Window::new("Bookmark(s)")
+            .collapsible(false)
+            .resizable(false)
+            .min_width(dialog_w)
+            .default_width(dialog_w)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                if bookmarks.is_empty() {
+                    ui.label("No bookmarks.");
+                    let idle = ui.allocate_response(
+                        egui::Vec2::ZERO,
+                        egui::Sense::focusable_noninteractive(),
+                    );
+                    self.grab_focus(DialogKind::Bookmark, &idle);
+                    return;
+                }
+                ui.set_min_width(dialog_w);
+                egui::ScrollArea::both()
+                    .id_salt("bookmark_list")
+                    .max_height(420.0)
+                    .min_scrolled_width(dialog_w)
+                    .show(ui, |ui| {
+                        let (clicked, first_row) = draw_bordered_table(
+                            ui,
+                            "bookmark_table",
+                            &["Line", "Label", "Text"],
+                            &rows,
+                            true,
+                        );
+                        if let Some(first) = first_row {
+                            self.grab_focus(DialogKind::Bookmark, &first);
+                            if self.activated(&first) {
+                                pick = Some(bookmarks[0].0);
+                            }
+                        }
+                        if let Some(idx) = clicked {
+                            pick = Some(bookmarks[idx].0);
+                        }
+                    });
+            });
+        self.bookmark_open = open;
+        if let Some(line) = pick {
+            self.swap_point = false;
+            self.view.jump_to_line(line, 1);
+            self.view.request_scroll_second_if_offscreen();
+            self.bookmark_open = false;
+        }
+    }
+
+    fn call_by_dialog(&mut self, ctx: &egui::Context) {
+        let Some((name, entries)) = self.call_by.clone() else {
+            return;
+        };
+        const MIN_TEXT_COLS: usize = 80;
+        let text_cols = entries
+            .iter()
+            .map(|entry| entry.text.chars().count())
+            .max()
+            .unwrap_or(0)
+            .max(MIN_TEXT_COLS);
+        let rows: Vec<Vec<String>> = entries
+            .iter()
+            .map(|entry| {
+                vec![
+                    format!("{:>6}", entry.seq),
+                    format!("{:<text_cols$}", entry.text),
+                ]
+            })
+            .collect();
+        let mut open = true;
+        let mut pick = None;
+        let glyph_w = ctx.fonts_mut(|fonts| fonts.glyph_width(&FontId::monospace(14.0), 'M'));
+        let table_w = glyph_w * (6 + text_cols) as f32 + 8.0 * 2.0 * 2.0;
+        let screen_w = (ctx.content_rect().width() - 40.0).max(320.0);
+        let dialog_w = (table_w + 24.0).min(screen_w);
+        egui::Window::new("Call by")
+            .collapsible(false)
+            .resizable(false)
+            .min_width(dialog_w)
+            .default_width(dialog_w)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(format!("Paragraph: {name}"));
+                ui.add_space(4.0);
+                if entries.is_empty() {
+                    ui.label("No callers found.");
+                    let idle = ui.allocate_response(
+                        egui::Vec2::ZERO,
+                        egui::Sense::focusable_noninteractive(),
+                    );
+                    self.grab_focus(DialogKind::CallBy, &idle);
+                    return;
+                }
+                ui.set_min_width(dialog_w);
+                egui::ScrollArea::both()
+                    .id_salt("call_by_list")
+                    .max_height(420.0)
+                    .min_scrolled_width(dialog_w)
+                    .show(ui, |ui| {
+                        let (clicked, first_row) = draw_bordered_table(
+                            ui,
+                            "call_by_table",
+                            &["Line", "Text"],
+                            &rows,
+                            true,
+                        );
+                        if let Some(first) = first_row {
+                            self.grab_focus(DialogKind::CallBy, &first);
+                            if self.activated(&first) {
+                                pick = Some(entries[0].line);
+                            }
+                        }
+                        if let Some(idx) = clicked {
+                            pick = Some(entries[idx].line);
+                        }
+                    });
+            });
+        if !open {
+            self.call_by = None;
+        }
+        if let Some(line) = pick {
+            self.swap_point = false;
+            self.follow_call(&ParagraphCall {
+                col: 1,
+                len: 0,
+                line,
+                target_col: 1,
+                path: None,
+            });
+            self.call_by = None;
+        }
+    }
+
+    fn keys_dialog(&mut self, ctx: &egui::Context) {
+        const KEY_ROWS: &[(&str, &str)] = &[
+            ("F1", "Help"),
+            ("F2", "Bookmark(s) list"),
+            ("F3", "End / close current file"),
+            ("F4", "Document List (SWAP LIST)"),
+            ("F5", "Repeat Find (RFIND; Shift+F5 = RFIND PREV)"),
+            ("F6", "Repeat Change (RCHANGE)"),
+            ("F7", "Scroll Up"),
+            ("F8", "Scroll Down"),
+            ("F9", "Swap screen (SWAP)"),
+            ("F10", "Scroll Left"),
+            ("F11", "Scroll Right"),
+            ("F12", "Retrieve command (Shift+F12 = forward)"),
+        ];
+        let mut open = self.keys_open;
+        let mut close = false;
+        let rows: Vec<Vec<String>> = KEY_ROWS
+            .iter()
+            .map(|(key, func)| vec![(*key).to_string(), (*func).to_string()])
+            .collect();
+        egui::Window::new("Keys")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                draw_bordered_table(ui, "keys_table", &["Key", "Function"], &rows, false);
+                ui.add_space(8.0);
+                ui.vertical_centered(|ui| {
+                    let ok = ui.button("OK");
+                    self.grab_focus(DialogKind::Keys, &ok);
+                    if self.activated(&ok) {
+                        close = true;
+                    }
+                });
+            });
+        self.keys_open = open && !close;
+    }
+
     /// Close the front dialog. Escape uses this for every dialog.
     fn dialog_open(&self) -> bool {
         self.front_dialog().is_some()
@@ -3006,6 +3391,14 @@ impl Window {
             Some(DialogKind::Reopen)
         } else if self.options_open {
             Some(DialogKind::Options)
+        } else if self.find_open {
+            Some(DialogKind::Find)
+        } else if self.bookmark_open {
+            Some(DialogKind::Bookmark)
+        } else if self.call_by.is_some() {
+            Some(DialogKind::CallBy)
+        } else if self.keys_open {
+            Some(DialogKind::Keys)
         } else if self.help_open {
             Some(DialogKind::Help)
         } else if self.about_open {
@@ -3059,6 +3452,22 @@ impl Window {
             self.options_draft = None;
             return true;
         }
+        if self.find_open {
+            self.find_open = false;
+            return true;
+        }
+        if self.bookmark_open {
+            self.bookmark_open = false;
+            return true;
+        }
+        if self.call_by.is_some() {
+            self.call_by = None;
+            return true;
+        }
+        if self.keys_open {
+            self.keys_open = false;
+            return true;
+        }
         if self.help_open {
             self.help_open = false;
             return true;
@@ -3069,6 +3478,7 @@ impl Window {
         }
         if self.recent_open {
             self.recent_open = false;
+            self.recent_selected.clear();
             return true;
         }
         if self.view.session.swap_list_open() {
@@ -3083,6 +3493,11 @@ impl Window {
         let mut open = self.recent_open;
         let paths = self.recent.clone();
         let mut pick = None;
+        let mut toggle = None;
+        let mut remove = None;
+        let mut open_selected = false;
+        let mut open_all = false;
+        let ctrl = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
         egui::Window::new("Recent files")
             .collapsible(false)
             .resizable(false)
@@ -3096,23 +3511,216 @@ impl Window {
                         egui::Sense::focusable_noninteractive(),
                     );
                     self.grab_focus(DialogKind::Recent, &idle);
+                    return;
                 }
-                for (index, path) in paths.iter().enumerate() {
-                    let button = ui.button(path.display().to_string());
-                    if index == 0 {
-                        self.grab_focus(DialogKind::Recent, &button);
+                egui::Grid::new("recent_files_list")
+                    .num_columns(2)
+                    .spacing([8.0, 4.0])
+                    .show(ui, |ui| {
+                        for (index, path) in paths.iter().enumerate() {
+                            let is_selected = self
+                                .recent_selected
+                                .iter()
+                                .any(|item| same_file(item, path));
+                            let button = ui.add(
+                                egui::Button::new(path.display().to_string())
+                                    .selected(is_selected),
+                            );
+                            if index == 0 {
+                                self.grab_focus(DialogKind::Recent, &button);
+                            }
+                            if ctrl && button.clicked() {
+                                toggle = Some(path.clone());
+                            } else if self.activated(&button) {
+                                pick = Some(path.clone());
+                            }
+                            let cross = ui
+                                .add(egui::Button::new("×").min_size(Vec2::new(22.0, 22.0)))
+                                .on_hover_text("Remove from recent files");
+                            if self.activated(&cross) {
+                                remove = Some(path.clone());
+                            }
+                            ui.end_row();
+                        }
+                    });
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if !self.recent_selected.is_empty() {
+                        let sel_label = format!("Open Selected ({})", self.recent_selected.len());
+                        let sel_button = ui.button(sel_label);
+                        if self.activated(&sel_button) {
+                            open_selected = true;
+                        }
                     }
-                    if self.activated(&button) {
-                        pick = Some(path.clone());
+                    let all_button = ui.button("Open All");
+                    if self.activated(&all_button) {
+                        open_all = true;
                     }
-                }
+                });
             });
         self.recent_open = open;
-        if let Some(path) = pick {
+        if !open {
+            self.recent_selected.clear();
+        }
+        if let Some(path) = toggle {
+            if let Some(pos) = self
+                .recent_selected
+                .iter()
+                .position(|item| same_file(item, &path))
+            {
+                self.recent_selected.remove(pos);
+            } else {
+                self.recent_selected.push(path);
+            }
+        } else if let Some(path) = remove {
+            self.recent.retain(|item| !same_file(item, &path));
+            self.recent_selected.retain(|item| !same_file(item, &path));
+            self.save_config();
+        } else if open_selected {
+            let chosen: Vec<std::path::PathBuf> = paths
+                .into_iter()
+                .filter(|path| {
+                    self.recent_selected
+                        .iter()
+                        .any(|item| same_file(item, path))
+                })
+                .collect();
+            self.recent_selected.clear();
+            if !chosen.is_empty() {
+                self.open_paths(chosen);
+                self.recent_open = false;
+            }
+        } else if open_all {
+            self.recent_selected.clear();
+            self.open_paths(paths);
+            self.recent_open = false;
+        } else if let Some(path) = pick {
+            self.recent_selected.clear();
             self.open_paths(vec![path]);
             self.recent_open = false;
         }
     }
+}
+
+fn draw_bordered_table(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    headers: &[&str],
+    rows: &[Vec<String>],
+    clickable: bool,
+) -> (Option<usize>, Option<egui::Response>) {
+    let font = FontId::monospace(14.0);
+    let pad_x = 8.0;
+    let pad_y = 4.0;
+    let header_color = Color32::from_rgb(235, 245, 255);
+    let text_color = Color32::from_rgb(225, 230, 240);
+    let header_bg = Color32::from_rgb(28, 44, 78);
+    let even_bg = Color32::from_rgb(10, 14, 34);
+    let odd_bg = Color32::from_rgb(16, 22, 46);
+    let hover_bg = Color32::from_rgb(36, 58, 96);
+    let border = Stroke::new(1.0, Color32::from_rgb(120, 150, 195));
+
+    let num_cols = headers.len();
+    let mut col_widths = vec![0.0f32; num_cols];
+    let mut row_h = ui
+        .painter()
+        .fonts_mut(|fonts| fonts.row_height(&font).max(16.0));
+    let header_galleys: Vec<_> = headers
+        .iter()
+        .enumerate()
+        .map(|(col, text)| {
+            let g = ui
+                .painter()
+                .layout_no_wrap((*text).to_string(), font.clone(), header_color);
+            col_widths[col] = col_widths[col].max(g.size().x + pad_x * 2.0);
+            row_h = row_h.max(g.size().y);
+            g
+        })
+        .collect();
+    let row_galleys: Vec<Vec<_>> = rows
+        .iter()
+        .map(|row| {
+            (0..num_cols)
+                .map(|col| {
+                    let cell = row.get(col).map(String::as_str).unwrap_or("");
+                    let g = ui
+                        .painter()
+                        .layout_no_wrap(cell.to_string(), font.clone(), text_color);
+                    col_widths[col] = col_widths[col].max(g.size().x + pad_x * 2.0);
+                    row_h = row_h.max(g.size().y);
+                    g
+                })
+                .collect()
+        })
+        .collect();
+
+    let cell_h = row_h + pad_y * 2.0;
+    let total_w: f32 = col_widths.iter().sum();
+    let total_h = cell_h * (1 + rows.len()) as f32;
+    let (table_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::hover());
+
+    // Header row
+    let header_rect = Rect::from_min_size(table_rect.min, Vec2::new(total_w, cell_h));
+    ui.painter().rect_filled(header_rect, 0.0, header_bg);
+    let mut x = table_rect.min.x;
+    for (col, galley) in header_galleys.into_iter().enumerate() {
+        ui.painter()
+            .galley(Pos2::new(x + pad_x, table_rect.min.y + pad_y), galley, header_color);
+        x += col_widths[col];
+    }
+
+    // Data rows
+    let mut clicked = None;
+    let mut first_row = None;
+    for (row_idx, galleys) in row_galleys.into_iter().enumerate() {
+        let y = table_rect.min.y + cell_h * (row_idx + 1) as f32;
+        let row_rect = Rect::from_min_size(Pos2::new(table_rect.min.x, y), Vec2::new(total_w, cell_h));
+        let mut bg = if row_idx % 2 == 0 { even_bg } else { odd_bg };
+        if clickable {
+            let response = ui
+                .interact(
+                    row_rect,
+                    ui.make_persistent_id((id_salt, row_idx)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if response.hovered() || response.has_focus() {
+                bg = hover_bg;
+            }
+            if response.clicked() {
+                clicked = Some(row_idx);
+            }
+            if row_idx == 0 {
+                first_row = Some(response);
+            }
+        }
+        ui.painter().rect_filled(row_rect, 0.0, bg);
+        let mut x = table_rect.min.x;
+        for (col, galley) in galleys.into_iter().enumerate() {
+            ui.painter()
+                .galley(Pos2::new(x + pad_x, y + pad_y), galley, text_color);
+            x += col_widths[col];
+        }
+    }
+
+    // Apparent outer border + horizontal and vertical grid lines
+    ui.painter()
+        .rect_stroke(table_rect, 0.0, border, egui::StrokeKind::Inside);
+    for r in 1..=rows.len() {
+        let y = table_rect.min.y + cell_h * r as f32;
+        ui.painter()
+            .hline(table_rect.min.x..=table_rect.max.x, y, border);
+    }
+    let mut x = table_rect.min.x;
+    for width in col_widths.iter().take(num_cols.saturating_sub(1)) {
+        x += *width;
+        ui.painter()
+            .vline(x, table_rect.min.y..=table_rect.max.y, border);
+    }
+
+    (clicked, first_row)
 }
 
 fn hover_note(response: &egui::Response, text: &str) {
@@ -3247,6 +3855,13 @@ fn menu_bar(ui: &mut egui::Ui, window: &mut Window) {
             ui.separator();
             if menu_item(ui, "Select All", Some("Ctrl+A"), &mut focus_first) {
                 window.view.select_all();
+            }
+            if menu_item(ui, "Bookmark(s)", Some("F2"), &mut focus_first) {
+                window.bookmark_open = true;
+            }
+            ui.separator();
+            if menu_item(ui, "Find...", Some("Ctrl+F"), &mut focus_first) {
+                window.find_open = true;
             }
         });
         let mut focus_first = descend && active == Some('V');
@@ -4024,6 +4639,17 @@ fn revealed_top(top: usize, idx: usize, page: usize) -> usize {
     }
 }
 
+fn revealed_top_second_line(top: usize, idx: usize, page: usize) -> usize {
+    let page = page.max(1);
+    if idx >= top && idx < top + page {
+        top
+    } else if page > 1 {
+        top_for_second_line(idx)
+    } else {
+        idx
+    }
+}
+
 /// Horizontal scroll that brings column `col0` into view.
 fn revealed_left(left: usize, col0: usize, cols: usize) -> usize {
     let cols = cols.max(1);
@@ -4584,6 +5210,11 @@ mod tests {
         assert_eq!(revealed_top(40, 12, 24), 12);
         assert_eq!(revealed_top(10, 12, 24), 10);
         assert_eq!(revealed_top(0, 30, 24), 7);
+        assert_eq!(revealed_top_second_line(10, 12, 24), 10);
+        assert_eq!(revealed_top_second_line(0, 30, 24), 29);
+        assert_eq!(revealed_top_second_line(40, 12, 24), 11);
+        assert_eq!(revealed_top_second_line(10, 1, 24), 0);
+        assert_eq!(revealed_top_second_line(10, 0, 24), 0);
         assert_eq!(revealed_left(0, 40, 10), 31);
         assert_eq!(revealed_left(20, 25, 10), 20);
         assert!(scroll_can_show(80, Some(90), 24, 200));

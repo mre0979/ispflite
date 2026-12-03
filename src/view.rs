@@ -94,6 +94,8 @@ pub struct EditorView {
     follow_cursor: bool,
     /// A successful LOCATE should sit on the second editor row.
     scroll_second: bool,
+    /// A successful FIND off-screen should sit on the second editor row.
+    scroll_second_if_offscreen: bool,
     history: Vec<String>,
     /// Index into `history` while F12 is walking previous commands.
     history_at: Option<usize>,
@@ -142,6 +144,7 @@ impl EditorView {
             insert_mode: true,
             follow_cursor: true,
             scroll_second: false,
+            scroll_second_if_offscreen: false,
             history: Vec::new(),
             history_at: None,
             mark: Mark::None,
@@ -330,6 +333,14 @@ impl EditorView {
         std::mem::take(&mut self.scroll_second)
     }
 
+    pub fn take_scroll_second_if_offscreen(&mut self) -> bool {
+        std::mem::take(&mut self.scroll_second_if_offscreen)
+    }
+
+    pub fn request_scroll_second_if_offscreen(&mut self) {
+        self.scroll_second_if_offscreen = true;
+    }
+
     pub fn set_status(&mut self, message: impl Into<String>) {
         self.status = message.into();
     }
@@ -367,6 +378,33 @@ impl EditorView {
             Err(err) => self.status = err.message,
         }
         self.commit_input();
+    }
+
+    /// Search from the current cursor position (used by the Find dialog).
+    pub fn find_text(&mut self, text: &str, match_case: bool, backward: bool) {
+        if text.is_empty() {
+            self.status = "Enter text to find".to_string();
+            return;
+        }
+        self.apply_end_cuts();
+        let ran = crate::commands::find_again(self.doc_mut(), text, match_case, "", backward);
+        match ran {
+            Ok(message) => {
+                self.restore_line_numbers();
+                self.land_on_number_column();
+                self.status = if message.is_empty() {
+                    "Ok".to_string()
+                } else {
+                    message
+                };
+            }
+            Err(err) => self.status = err.message,
+        }
+        self.commit_input();
+    }
+
+    pub fn clear_find_edge(&mut self) {
+        self.doc_mut().clear_rfind_edge();
     }
 
     /// F9 swaps. A positive number on the command line chooses the screen and is removed when the swap succeeds.
@@ -688,6 +726,41 @@ impl EditorView {
         let _ = self.doc_mut().set_cursor(end, end_col.max(1));
         self.follow_cursor = true;
         self.status = "Selected all".to_string();
+    }
+
+    /// Select the word under `(line, col)` in the data area (double-click).
+    pub fn select_word(&mut self, line: usize, col: usize) {
+        self.apply_end_cuts();
+        let Ok(row) = self.doc().line(line) else {
+            return;
+        };
+        if !row.is_data() {
+            return;
+        }
+        let chars: Vec<char> = row.text().chars().collect();
+        let idx = col.saturating_sub(1);
+        if idx >= chars.len() || !is_word_char(chars[idx]) {
+            self.click(PointerTarget::Data {
+                line,
+                col: col.max(1),
+            });
+            return;
+        }
+        let mut start = idx;
+        while start > 0 && is_word_char(chars[start - 1]) {
+            start -= 1;
+        }
+        let mut end = idx + 1;
+        while end < chars.len() && is_word_char(chars[end]) {
+            end += 1;
+        }
+        self.focus = Focus::Data;
+        self.mark = Mark::Data {
+            line,
+            col: start + 1,
+        };
+        let _ = self.doc_mut().set_cursor(line, end + 1);
+        self.follow_cursor = true;
     }
 
     pub fn copy_selection(&mut self) -> Option<String> {
@@ -2001,6 +2074,7 @@ impl EditorView {
         self.follow_cursor = true;
         if self.doc().cursor_on_find() {
             self.focus = Focus::Data;
+            self.scroll_second_if_offscreen = true;
             return;
         }
         self.focus = Focus::Prefix;
@@ -2208,6 +2282,10 @@ fn is_cut_command(command: &str) -> bool {
 }
 
 /// The last statement of a successful command line is LOCATE, including `.label`.
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || ch == '-'
+}
+
 fn command_locates(command: &str) -> bool {
     command
         .split(';')
@@ -3513,5 +3591,39 @@ mod tests {
         assert_eq!(view.command_col(), 3);
         view.handle_key(EditorKey::End);
         assert_eq!(view.command(), "FI");
+    }
+
+    #[test]
+    fn find_text_supports_match_case_and_backward() {
+        let mut view = EditorView::with_text("Alpha\nalpha\nALPHA\n");
+        view.click(PointerTarget::Data { line: 2, col: 1 });
+
+        // Case-insensitive forward finds line 2, then line 3, then line 4.
+        view.find_text("alpha", false, false);
+        assert_eq!(view.cursor(), (2, 1));
+        view.find_text("alpha", false, false);
+        assert_eq!(view.cursor(), (3, 1));
+        view.find_text("alpha", false, false);
+        assert_eq!(view.cursor(), (4, 1));
+
+        // Case-sensitive backward from line 4 finds only exact "alpha" on line 3.
+        view.clear_find_edge();
+        view.find_text("alpha", true, true);
+        assert_eq!(view.cursor(), (3, 1));
+        view.find_text("alpha", true, true);
+        assert_eq!(view.cursor(), (3, 1));
+        assert_eq!(view.status(), "Top of data reached");
+    }
+
+    #[test]
+    fn select_word_highlights_word_under_double_click() {
+        let mut view = EditorView::with_text("       MOVE WS-TOTAL-AMT TO WS-OUT.\n");
+        view.select_word(2, 16);
+        assert_eq!(view.data_selection(2), Some((13, 25)));
+        assert_eq!(view.copy_selection().as_deref(), Some("WS-TOTAL-AMT"));
+
+        // Double-clicking on a space does not select a word.
+        view.select_word(2, 12);
+        assert_eq!(view.data_selection(2), None);
     }
 }

@@ -35,6 +35,10 @@ pub struct Session {
     pending_reveal: bool,
     /// SWAP LIST is waiting for a choice.
     swap_list: bool,
+    /// BOOKMARK primary command asked to open the Bookmark(s) dialog.
+    bookmark_dialog: bool,
+    /// KEYS primary command asked to open the Keys dialog.
+    keys_dialog: bool,
     /// CANCEL or EXIT asked the window to close this tab.
     pending_close: Option<PendingClose>,
     next_id: u32,
@@ -61,6 +65,8 @@ impl Session {
             swapbar: false,
             pending_reveal: false,
             swap_list: false,
+            bookmark_dialog: false,
+            keys_dialog: false,
             pending_close: None,
             next_id: 2,
             clip: Vec::new(),
@@ -195,6 +201,22 @@ impl Session {
 
     pub fn set_swap_list(&mut self, open: bool) {
         self.swap_list = open;
+    }
+
+    pub fn request_bookmark_dialog(&mut self) {
+        self.bookmark_dialog = true;
+    }
+
+    pub fn take_bookmark_dialog(&mut self) -> bool {
+        std::mem::take(&mut self.bookmark_dialog)
+    }
+
+    pub fn request_keys_dialog(&mut self) {
+        self.keys_dialog = true;
+    }
+
+    pub fn take_keys_dialog(&mut self) -> bool {
+        std::mem::take(&mut self.keys_dialog)
     }
 
     /// ISPF "Start a new screen" from the task list.

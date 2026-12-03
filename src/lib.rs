@@ -25,9 +25,9 @@ mod session;
 mod view;
 
 pub use cobol::{
-    cobol_outline, cobol_path, copy_name_links, definition_at, name_index, paragraph_calls,
-    paragraph_index, variable_index, variable_uses, CobolEntry, CobolKind, DefSite, NameIndex,
-    ParagraphCall, VariableDef,
+    cobol_outline, cobol_path, copy_name_links, definition_at, name_index, paragraph_callers,
+    paragraph_calls, paragraph_definition_at, paragraph_index, variable_index, variable_uses,
+    CallerEntry, CobolEntry, CobolKind, DefSite, NameIndex, ParagraphCall, VariableDef,
 };
 pub use commands::{execute, help_text};
 pub use document::{DisplayRow, Document, PendingBlock, Profile};

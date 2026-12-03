@@ -286,6 +286,412 @@ pub fn name_index(doc: &Document, folder: Option<&Path>) -> NameIndex {
     }
 }
 
+/// One caller of a COBOL paragraph, including continuation lines if the
+/// call statement spans more than one line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallerEntry {
+    /// 1-based internal line index where the call starts.
+    pub line: usize,
+    /// Displayed sequence / line number of that line.
+    pub seq: u32,
+    /// Complete call statement text (joining continuation lines when incomplete).
+    pub text: String,
+}
+
+/// If `col` on `line_no` is on a paragraph's own definition name, return that name (uppercase).
+pub fn paragraph_definition_at(
+    line: &str,
+    line_no: usize,
+    col: usize,
+    paragraphs: &HashMap<String, DefSite>,
+) -> Option<String> {
+    let mut found = None;
+    each_code_token(line, |col0, word| {
+        let start = col0 + 1;
+        let len = word.chars().count();
+        if col >= start && col < start + len {
+            found = Some(word.to_string());
+        }
+    });
+    let word = found?;
+    if crate::highlight::cobol_keyword(&word) {
+        return None;
+    }
+    let upper = word.to_ascii_uppercase();
+    let target = paragraphs.get(&upper)?;
+    if target.path.is_none() && target.line == line_no {
+        Some(upper)
+    } else {
+        None
+    }
+}
+
+/// Every `PERFORM` or `GO TO` statement in `doc` that calls `target_name`.
+/// Multi-line statements are joined into a single complete statement string.
+pub fn paragraph_callers(doc: &Document, target_name: &str) -> Vec<CallerEntry> {
+    let target_upper = target_name.to_ascii_uppercase();
+    let mut callers = Vec::new();
+    let mut expect_name = false;
+    let mut after_go = false;
+    let mut stmt_start: Option<usize> = None;
+    let mut in_goto_list = false;
+    let mut seen_starts: Vec<usize> = Vec::new();
+
+    for line_no in 1..doc.last_line() {
+        let Ok(row) = doc.line(line_no) else {
+            continue;
+        };
+        if !row.is_data() {
+            continue;
+        }
+        let chars: Vec<char> = row.text().chars().collect();
+        let Some((start, end)) = call_span(&chars) else {
+            continue;
+        };
+        let mut i = start;
+        while i < end {
+            let ch = chars[i];
+            if ch.is_whitespace() {
+                i += 1;
+                continue;
+            }
+            if ch == '.' {
+                expect_name = false;
+                after_go = false;
+                in_goto_list = false;
+                stmt_start = None;
+                i += 1;
+                continue;
+            }
+            if ch == '"' || ch == '\'' {
+                i = skip_string(&chars, i, end);
+                expect_name = false;
+                after_go = false;
+                in_goto_list = false;
+                continue;
+            }
+            if ch == '*' && i + 1 < end && chars[i + 1] == '>' {
+                break;
+            }
+            let Some((word, next)) = take_word(&chars, i, end) else {
+                expect_name = false;
+                after_go = false;
+                in_goto_list = false;
+                i += 1;
+                continue;
+            };
+            let upper = word.to_ascii_uppercase();
+            if after_go {
+                after_go = false;
+                if upper == "TO" {
+                    expect_name = true;
+                    in_goto_list = true;
+                } else {
+                    expect_name = false;
+                    in_goto_list = false;
+                }
+                i = next;
+                continue;
+            }
+            if upper == "PERFORM" {
+                stmt_start = Some(line_no);
+                expect_name = true;
+                in_goto_list = false;
+                i = next;
+                continue;
+            }
+            if matches!(upper.as_str(), "THRU" | "THROUGH") {
+                if stmt_start.is_none() {
+                    stmt_start = Some(line_no);
+                }
+                expect_name = true;
+                in_goto_list = false;
+                i = next;
+                continue;
+            }
+            if upper == "GOTO" {
+                stmt_start = Some(line_no);
+                expect_name = true;
+                in_goto_list = true;
+                i = next;
+                continue;
+            }
+            if upper == "GO" {
+                stmt_start = Some(line_no);
+                after_go = true;
+                expect_name = false;
+                in_goto_list = false;
+                i = next;
+                continue;
+            }
+            if (expect_name || in_goto_list) && !crate::highlight::cobol_keyword(&upper) {
+                if upper == target_upper {
+                    let call_line = stmt_start.unwrap_or(line_no);
+                    if !seen_starts.contains(&call_line) {
+                        seen_starts.push(call_line);
+                        let seq = doc.line(call_line).map(|r| r.seq).unwrap_or(0);
+                        let text = collect_complete_call_statement(doc, call_line, line_no);
+                        callers.push(CallerEntry {
+                            line: call_line,
+                            seq,
+                            text,
+                        });
+                    }
+                }
+                expect_name = false;
+                i = next;
+                continue;
+            }
+            if upper == "DEPENDING" {
+                in_goto_list = false;
+            } else if is_statement_starter(&upper) {
+                stmt_start = None;
+                in_goto_list = false;
+            }
+            expect_name = false;
+            i = next;
+        }
+    }
+    callers
+}
+
+fn collect_complete_call_statement(
+    doc: &Document,
+    start_line: usize,
+    match_line: usize,
+) -> String {
+    let Ok(first) = doc.line(start_line) else {
+        return String::new();
+    };
+    let mut out = first.text().trim_end().to_string();
+    let mut last_code = code_slice(first.text()).trim_end().to_string();
+    let mut cur = start_line;
+
+    while cur + 1 < doc.last_line() {
+        if cur >= match_line && line_ends_statement(&last_code) {
+            break;
+        }
+        // Find next non-comment, non-blank data line.
+        let mut next_line = cur + 1;
+        let mut found_next = None;
+        while next_line < doc.last_line() {
+            let Ok(row) = doc.line(next_line) else {
+                break;
+            };
+            if !row.is_data() {
+                next_line += 1;
+                continue;
+            }
+            let code = code_slice(row.text());
+            let trimmed = code.trim();
+            if trimmed.is_empty() {
+                next_line += 1;
+                continue;
+            }
+            found_next = Some((next_line, trimmed.to_string()));
+            break;
+        }
+        let Some((next_idx, next_code)) = found_next else {
+            break;
+        };
+        if next_idx > match_line && !is_call_continuation(&last_code, &next_code) {
+            break;
+        }
+        out.push(' ');
+        out.push_str(&next_code);
+        last_code = next_code;
+        cur = next_idx;
+    }
+    out
+}
+
+fn code_slice(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let Some((start, end)) = call_span(&chars) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    let mut i = start;
+    while i < end {
+        if chars[i] == '*' && i + 1 < end && chars[i + 1] == '>' {
+            break;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn line_ends_statement(code: &str) -> bool {
+    let mut in_quote: Option<char> = None;
+    let mut last_non_ws = None;
+    for ch in code.chars() {
+        if let Some(q) = in_quote {
+            if ch == q {
+                in_quote = None;
+            }
+        } else if ch == '\'' || ch == '"' {
+            in_quote = Some(ch);
+        } else if !ch.is_whitespace() {
+            last_non_ws = Some(ch);
+        }
+    }
+    last_non_ws == Some('.')
+}
+
+fn first_word_upper(code: &str) -> Option<String> {
+    let chars: Vec<char> = code.chars().collect();
+    let mut i = 0;
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
+    }
+    let (word, _) = take_word(&chars, i, chars.len())?;
+    Some(word.to_ascii_uppercase())
+}
+
+fn last_word_upper(code: &str) -> Option<String> {
+    let chars: Vec<char> = code.chars().collect();
+    let mut last = None;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            i = skip_string(&chars, i, chars.len());
+            last = None;
+            continue;
+        }
+        if let Some((word, next)) = take_word(&chars, i, chars.len()) {
+            last = Some(word.to_ascii_uppercase());
+            i = next;
+        } else {
+            i += 1;
+        }
+    }
+    last
+}
+
+fn is_call_continuation(prev_code: &str, next_code: &str) -> bool {
+    // A paragraph/section header (ends with '.' and is a single token) is never a continuation.
+    let next_trimmed = next_code.trim();
+    if next_trimmed.ends_with('.') && !next_trimmed.contains(char::is_whitespace) {
+        return false;
+    }
+    if let Some(first) = first_word_upper(next_code) {
+        if matches!(
+            first.as_str(),
+            "THRU"
+                | "THROUGH"
+                | "UNTIL"
+                | "VARYING"
+                | "FROM"
+                | "BY"
+                | "AFTER"
+                | "WITH"
+                | "TEST"
+                | "BEFORE"
+                | "TIMES"
+                | "DEPENDING"
+                | "ON"
+                | "AND"
+                | "OR"
+                | "NOT"
+                | "TO"
+        ) {
+            return true;
+        }
+        if is_statement_starter(&first) {
+            return false;
+        }
+    }
+    if let Some(last) = last_word_upper(prev_code) {
+        if matches!(
+            last.as_str(),
+            "PERFORM"
+                | "GO"
+                | "GOTO"
+                | "TO"
+                | "THRU"
+                | "THROUGH"
+                | "UNTIL"
+                | "VARYING"
+                | "FROM"
+                | "BY"
+                | "AFTER"
+                | "WITH"
+                | "TEST"
+                | "DEPENDING"
+                | "ON"
+                | "AND"
+                | "OR"
+                | "NOT"
+        ) {
+            return true;
+        }
+    }
+    let prev_end = prev_code.trim_end();
+    prev_end.ends_with('=') || prev_end.ends_with('<') || prev_end.ends_with('>')
+}
+
+fn is_statement_starter(upper: &str) -> bool {
+    matches!(
+        upper,
+        "ACCEPT"
+            | "ADD"
+            | "ALTER"
+            | "CALL"
+            | "CANCEL"
+            | "CLOSE"
+            | "COMPUTE"
+            | "CONTINUE"
+            | "DELETE"
+            | "DISPLAY"
+            | "DIVIDE"
+            | "ELSE"
+            | "END-CALL"
+            | "END-EVALUATE"
+            | "END-IF"
+            | "END-PERFORM"
+            | "END-READ"
+            | "END-SEARCH"
+            | "END-WRITE"
+            | "ENTRY"
+            | "EVALUATE"
+            | "EXEC"
+            | "EXIT"
+            | "GO"
+            | "GOBACK"
+            | "GOTO"
+            | "IF"
+            | "INITIALIZE"
+            | "INSPECT"
+            | "MERGE"
+            | "MOVE"
+            | "MULTIPLY"
+            | "NEXT"
+            | "OPEN"
+            | "PERFORM"
+            | "READ"
+            | "RELEASE"
+            | "RETURN"
+            | "REWRITE"
+            | "SEARCH"
+            | "SET"
+            | "SORT"
+            | "START"
+            | "STOP"
+            | "STRING"
+            | "SUBTRACT"
+            | "UNSTRING"
+            | "USE"
+            | "WHEN"
+            | "WRITE"
+    )
+}
+
 /// The variable, paragraph, or copybook named by the code word at `col`.
 ///
 /// A call or a use is chosen first, the same way Ctrl-click chooses. The
@@ -339,6 +745,10 @@ pub fn definition_at(
         });
     }
     if let Some(target) = paragraphs.get(&upper) {
+        // The paragraph's own header line is the definition; there is nowhere to go.
+        if target.path.is_none() && target.line == line_no {
+            return None;
+        }
         return Some(ParagraphCall {
             col: start,
             len,
@@ -839,6 +1249,76 @@ compute.\n\
         let targets = paragraph_index(&cobol_outline(&doc));
         assert!(targets.get("COMPUTE").is_some());
         assert!(paragraph_calls("    perform compute", &targets).is_empty());
+    }
+
+    #[test]
+    fn paragraph_header_has_no_go_to_definition() {
+        let source = "procedure division.\n1000-main.\n    perform 1000-main\n";
+        let doc = Document::from_text(source);
+        let defs = variable_index(&doc);
+        let targets = paragraph_index(&cobol_outline(&doc));
+        let copies = HashMap::new();
+        let header_line = targets.get("1000-MAIN").unwrap().line;
+        let header = doc.line(header_line).unwrap().text().to_string();
+        assert!(definition_at(&header, header_line, 1, &defs, &targets, &copies).is_none());
+
+        let call = "    perform 1000-main";
+        let link = definition_at(call, header_line + 1, 13, &defs, &targets, &copies).unwrap();
+        assert_eq!(link.line, header_line);
+    }
+
+    #[test]
+    fn paragraph_callers_collects_complete_multiline_statements() {
+        let source = "\
+procedure division.
+0000-start.
+    perform 1000-main.
+    perform 1000-main
+       thru 1000-exit
+      until ws-eof = 'Y'.
+    perform
+        1000-main
+    move a to b.
+    go to 1000-main.
+1000-main.
+    exit.
+1000-exit.
+    exit.
+";
+        let doc = Document::from_text(source);
+        let targets = paragraph_index(&cobol_outline(&doc));
+        let header_line = targets.get("1000-MAIN").unwrap().line;
+        let header = doc.line(header_line).unwrap().text().to_string();
+        assert_eq!(
+            paragraph_definition_at(&header, header_line, 1, &targets).as_deref(),
+            Some("1000-MAIN")
+        );
+        assert_eq!(
+            paragraph_definition_at("    perform 1000-main.", 4, 15, &targets),
+            None
+        );
+
+        let callers = paragraph_callers(&doc, "1000-MAIN");
+        assert_eq!(callers.len(), 4, "{callers:?}");
+        assert_eq!(callers[0].seq, 3);
+        assert!(callers[0].text.contains("perform 1000-main."));
+        assert_eq!(callers[1].seq, 4);
+        assert!(
+            callers[1].text.contains("perform 1000-main")
+                && callers[1].text.contains("thru 1000-exit")
+                && callers[1].text.contains("until ws-eof = 'Y'."),
+            "{}",
+            callers[1].text
+        );
+        assert_eq!(callers[2].seq, 7);
+        assert!(
+            callers[2].text.contains("perform") && callers[2].text.contains("1000-main"),
+            "{}",
+            callers[2].text
+        );
+        assert!(!callers[2].text.contains("move a to b"), "{}", callers[2].text);
+        assert_eq!(callers[3].seq, 10);
+        assert!(callers[3].text.contains("go to 1000-main."));
     }
 
     #[test]

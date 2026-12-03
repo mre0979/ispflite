@@ -71,7 +71,11 @@ fn execute_one(session: &mut Session, input: &str) -> EditResult<String> {
         "SORT" => sort_cmd(&mut session.current_mut().doc, rest),
         "TOP" => scroll_edge(&mut session.current_mut().doc, true, rest),
         "BOTTOM" | "BOT" => scroll_edge(&mut session.current_mut().doc, false, rest),
-        "BOOKMARK" | "BM" => bookmark(&mut session.current_mut().doc, rest),
+        "BOOKMARK" | "BM" => bookmark_cmd(session, rest),
+        "KEYS" => {
+            session.request_keys_dialog();
+            Ok("Keys".to_string())
+        }
         "RFIND" | "RF" => crate::more::rfind(&mut session.current_mut().doc, rest),
         "RCHANGE" | "RCHG" | "RC" => crate::more::rchange(&mut session.current_mut().doc),
         "RLOCATE" | "RLOC" | "RL" => crate::more::rlocate(&mut session.current_mut().doc),
@@ -315,11 +319,15 @@ pub(crate) fn locate_again(doc: &mut Document, operand: &str) -> EditResult<Stri
 }
 
 fn quote_operand(text: &str, case_sensitive: bool) -> String {
-    let escaped = text.replace('\'', "''");
+    let has_single_before_ws = text
+        .chars()
+        .zip(text.chars().skip(1))
+        .any(|(a, b)| a == '\'' && b.is_whitespace());
+    let quote = if has_single_before_ws { '"' } else { '\'' };
     if case_sensitive {
-        format!("C'{escaped}'")
+        format!("C{quote}{text}{quote}")
     } else {
-        format!("'{escaped}'")
+        format!("{quote}{text}{quote}")
     }
 }
 
@@ -1209,37 +1217,17 @@ fn apply_bookmark(doc: &mut Document, line: usize, text: &str) -> EditResult<Str
     Ok(format!("Bookmark {name} set"))
 }
 
-fn bookmark(doc: &mut Document, rest: &str) -> EditResult<String> {
+fn bookmark_cmd(session: &mut Session, rest: &str) -> EditResult<String> {
     let rest = rest.trim();
-    if rest.is_empty() {
-        let line = doc.cursor().0;
-        if let Some(name) = doc.line(line)?.label.clone() {
-            return Ok(format!("Bookmark {name}"));
-        }
-        let name = next_bookmark(doc)?;
-        doc.set_label(line, Some(&name))?;
-        return Ok(format!("Bookmark {name} set"));
+    if rest.is_empty() || rest.eq_ignore_ascii_case("LIST") || rest == "?" {
+        session.request_bookmark_dialog();
+        return Ok(bookmark_list(&session.current().doc));
     }
-    if rest.eq_ignore_ascii_case("LIST") || rest == "?" {
-        return Ok(bookmark_list(doc));
-    }
+    let doc = &mut session.current_mut().doc;
     let line = doc.cursor().0;
     let name = normalize_bookmark(rest)?;
     doc.set_label(line, Some(&name))?;
     Ok(format!("Bookmark {name} set"))
-}
-
-fn next_bookmark(doc: &Document) -> EditResult<String> {
-    for ch in 'A'..='Z' {
-        let name = format!(".{ch}");
-        let used = (1..doc.last_line()).any(|line| {
-            doc.line(line).ok().and_then(|row| row.label.as_deref()) == Some(name.as_str())
-        });
-        if !used {
-            return Ok(name);
-        }
-    }
-    Err(EditError::new("No free bookmark from .A to .Z"))
 }
 
 fn bookmark_list(doc: &Document) -> String {
@@ -2943,13 +2931,11 @@ fn take_quoted(input: &str) -> EditResult<(String, &str)> {
         consumed += c.len_utf8();
         i += 1;
         if c == quote {
-            if rest_chars.get(i) == Some(&quote) {
-                consumed += quote.len_utf8();
-                i += 1;
-                out.push(quote);
-            } else {
+            let next = rest_chars.get(i);
+            if next.is_none() || next.is_some_and(|ch| ch.is_whitespace()) {
                 return Ok((out, input[consumed..].trim_start()));
             }
+            out.push(quote);
         } else {
             out.push(c);
         }
@@ -3198,10 +3184,14 @@ fn split_statements(input: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;
-    for c in input.chars() {
+    let chars: Vec<char> = input.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
         if let Some(q) = quote {
             current.push(c);
-            if c == q {
+            let next = chars.get(i + 1);
+            if c == q
+                && (next.is_none() || next.is_some_and(|ch| ch.is_whitespace() || *ch == ';'))
+            {
                 quote = None;
             }
         } else if c == '\'' || c == '"' {
@@ -3405,6 +3395,31 @@ mod tests {
                 .seq,
             1
         );
+    }
+
+    #[test]
+    fn consecutive_single_quotes_in_find_and_change() {
+        let mut session = loaded("say 'o' and 'o'\njust ' here\n");
+        let msg = execute(&mut session, "F '''").unwrap();
+        assert!(msg.contains("Found ''' on line 1 column 5"), "{msg}");
+        let msg = execute(&mut session, "RFIND").unwrap();
+        assert!(msg.contains("Found ''' on line 1 column 7"), "{msg}");
+
+        let msg = execute(&mut session, "F ''o'' FIRST").unwrap();
+        assert!(msg.contains("Found ''o'' on line 1 column 5"), "{msg}");
+        let msg = execute(&mut session, "RFIND").unwrap();
+        assert!(msg.contains("Found ''o'' on line 1 column 13"), "{msg}");
+
+        let msg = execute(&mut session, "C ''o'' ''x'' ALL").unwrap();
+        assert!(msg.contains("2"), "{msg}");
+        assert_eq!(
+            session.current().doc.line_text(2).unwrap(),
+            "say 'x' and 'x'"
+        );
+
+        execute(&mut session, "C ''' '' ALL").unwrap();
+        assert_eq!(session.current().doc.line_text(2).unwrap(), "say x and x");
+        assert_eq!(session.current().doc.line_text(3).unwrap(), "just  here");
     }
 
     #[test]
@@ -3729,6 +3744,11 @@ mod tests {
             ".HERE"
         );
         execute(&mut session, "BM").unwrap();
+        assert!(session.take_bookmark_dialog());
+        assert!(!session.take_bookmark_dialog());
+        execute(&mut session, "KEYS").unwrap();
+        assert!(session.take_keys_dialog());
+        assert!(!session.take_keys_dialog());
         execute(&mut session, ".HERE").unwrap();
         assert_eq!(session.current().doc.cursor().0, 3);
         execute(&mut session, "BM LIST").unwrap();
